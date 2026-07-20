@@ -8,47 +8,44 @@
 
 using namespace std;
 
-// Organize with separate files per index prefix
-// File naming: first 2 chars of index as file prefix
-// Each file stores sorted (index, value) pairs
+// Use 16 bucket files maximum (under the 20 file limit)
+// In each bucket, keep entries sorted by (index, value)
+// This allows binary search for faster lookups
 
-const string PREFIX = "f_";
+const int NUM_BUCKETS = 16;
 
 inline bool file_exists(const string& filename) {
     struct stat buffer;
     return (stat(filename.c_str(), &buffer) == 0);
 }
 
-string get_filename(const string& index) {
-    if (index.empty()) return PREFIX + "empty";
-    // Use first 2 characters as bucket
-    string prefix;
-    if (index.length() >= 2) {
-        prefix = index.substr(0, 2);
-    } else {
-        prefix = index + "_";
+size_t hash_string(const string& s) {
+    size_t h = 0;
+    for (char c : s) {
+        h = h * 31 + (unsigned char)c;
     }
-    // Escape special characters
-    string escaped;
-    for (char c : prefix) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-            escaped += c;
-        } else {
-            escaped += "_" + to_string((int)(unsigned char)c) + "_";
-        }
-    }
-    return PREFIX + escaped;
+    return h;
+}
+
+string get_bucket_filename(int bucket_id) {
+    return "bucket" + to_string(bucket_id) + ".bin";
 }
 
 struct Entry {
     string index;
     int value;
     bool deleted;
+    bool operator<(const Entry& other) const {
+        if (index != other.index) return index < other.index;
+        return value < other.value;
+    }
 };
 
-// Read all entries from a file
-vector<Entry> read_entries(const string& filename) {
+// Read all entries from bucket file
+vector<Entry> read_bucket(int bucket_id) {
     vector<Entry> entries;
+    string filename = get_bucket_filename(bucket_id);
+    
     if (!file_exists(filename)) return entries;
     
     ifstream file(filename, ios::binary);
@@ -78,9 +75,13 @@ vector<Entry> read_entries(const string& filename) {
     return entries;
 }
 
-// Write entries to a file
-void write_entries(const string& filename, const vector<Entry>& entries) {
+// Write entries to bucket file (maintains sorted order)
+void write_bucket(int bucket_id, vector<Entry>& entries) {
+    sort(entries.begin(), entries.end());
+    
+    string filename = get_bucket_filename(bucket_id);
     ofstream file(filename, ios::binary | ios::trunc);
+    
     for (const auto& e : entries) {
         unsigned char index_len = static_cast<unsigned char>(e.index.length());
         file.write(reinterpret_cast<const char*>(&index_len), 1);
@@ -92,48 +93,55 @@ void write_entries(const string& filename, const vector<Entry>& entries) {
     file.close();
 }
 
-// Find values for index (O(n) for file read, but memory efficient)
-vector<int> find_values(const string& index) {
+// Find values for a specific index
+vector<int> find_values(const string& target_index, int bucket_id) {
     vector<int> values;
-    string filename = get_filename(index);
-    vector<Entry> entries = read_entries(filename);
+    vector<Entry> entries = read_bucket(bucket_id);
     
-    for (const auto& e : entries) {
-        if (!e.deleted && e.index == index) {
-            values.push_back(e.value);
+    // Use binary search to find start of index range
+    auto it = lower_bound(entries.begin(), entries.end(), Entry{target_index, 0, false});
+    
+    while (it != entries.end() && it->index == target_index) {
+        if (!it->deleted) {
+            values.push_back(it->value);
         }
+        ++it;
     }
-    sort(values.begin(), values.end());
-    return values;
+    
+    return values; // Already sorted due to file being sorted
 }
 
-// Insert entry
-void insert_entry(const string& index, int value) {
-    string filename = get_filename(index);
-    vector<Entry> entries = read_entries(filename);
+// Insert entry (maintains sorted order)
+void insert_entry(const string& index, int value, int bucket_id) {
+    vector<Entry> entries = read_bucket(bucket_id);
+    
+    // Binary search for insertion point
+    auto it = lower_bound(entries.begin(), entries.end(), Entry{index, value, false});
     
     // Check if already exists
-    for (const auto& e : entries) {
-        if (!e.deleted && e.index == index && e.value == value) {
-            return;
+    while (it != entries.end() && it->index == index && it->value <= value) {
+        if (it->value == value && !it->deleted) {
+            return; // Already exists
         }
+        ++it;
     }
     
-    entries.push_back({index, value, false});
-    write_entries(filename, entries);
+    // Insert at correct position
+    entries.insert(lower_bound(entries.begin(), entries.end(), Entry{index, value, false}), 
+                   Entry{index, value, false});
+    
+    write_bucket(bucket_id, entries);
 }
 
 // Delete entry
-void delete_entry(const string& index, int value) {
-    string filename = get_filename(index);
-    vector<Entry> entries = read_entries(filename);
+void delete_entry(const string& target_index, int target_value, int bucket_id) {
+    vector<Entry> entries = read_bucket(bucket_id);
     
-    for (auto& e : entries) {
-        if (!e.deleted && e.index == index && e.value == value) {
-            e.deleted = true;
-            write_entries(filename, entries);
-            return;
-        }
+    auto it = lower_bound(entries.begin(), entries.end(), Entry{target_index, target_value, false});
+    
+    if (it != entries.end() && it->index == target_index && it->value == target_value && !it->deleted) {
+        it->deleted = true;
+        write_bucket(bucket_id, entries);
     }
 }
 
@@ -152,16 +160,28 @@ int main() {
             string index;
             int value;
             cin >> index >> value;
-            insert_entry(index, value);
+            
+            size_t h = hash_string(index);
+            int bucket_id = h % NUM_BUCKETS;
+            
+            insert_entry(index, value, bucket_id);
         } else if (cmd == "delete") {
             string index;
             int value;
             cin >> index >> value;
-            delete_entry(index, value);
+            
+            size_t h = hash_string(index);
+            int bucket_id = h % NUM_BUCKETS;
+            
+            delete_entry(index, value, bucket_id);
         } else if (cmd == "find") {
             string index;
             cin >> index;
-            vector<int> values = find_values(index);
+            
+            size_t h = hash_string(index);
+            int bucket_id = h % NUM_BUCKETS;
+            
+            vector<int> values = find_values(index, bucket_id);
             if (values.empty()) {
                 cout << "null\n";
             } else {

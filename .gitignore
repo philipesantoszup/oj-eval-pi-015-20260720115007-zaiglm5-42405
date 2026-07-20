@@ -3,5 +3,4 @@ CMakeCache.txt
 code
 Makefile
 cmake_install.cmake
-*.bin
-f_*
+bucket*.bin
