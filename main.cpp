@@ -6,7 +6,7 @@
 #include <set>
 #include <cstring>
 #include <sys/stat.h>
-#include <map>
+#include <unordered_map>
 
 using namespace std;
 
@@ -25,10 +25,18 @@ size_t hash_string(const string& s) {
     return h;
 }
 
-// In-memory cache for each bucket
-// Maps index -> set of values
-map<string, set<int>> bucket_cache[NUM_BUCKETS];
-bool cache_loaded[NUM_BUCKETS] = {false};
+// For each bucket, we store file offset and use lazy loading
+// When we modify entries, we write to a log file and merge at end
+
+struct Entry {
+    string index;
+    int value;
+    bool deleted;
+};
+
+// In-memory cache - only cache the currently active bucket
+unordered_map<string, set<int>> current_bucket_data;
+int current_bucket_id = -1;
 
 string get_bucket_filename(int bucket_id) {
     return "bucket" + to_string(bucket_id) + ".bin";
@@ -36,19 +44,37 @@ string get_bucket_filename(int bucket_id) {
 
 // Load bucket into memory
 void load_bucket(int bucket_id) {
-    if (cache_loaded[bucket_id]) return;
+    if (current_bucket_id == bucket_id) return;
+    
+    // Save current bucket if needed
+    if (current_bucket_id >= 0) {
+        // Write back to file
+        string filename = get_bucket_filename(current_bucket_id);
+        FILE* f = freopen(filename.c_str(), "wb", fopen(filename.c_str(), "wb"));
+        if (f) {
+            for (auto& p : current_bucket_data) {
+                for (int value : p.second) {
+                    unsigned char index_len = static_cast<unsigned char>(p.first.length());
+                    fwrite(&index_len, 1, 1, f);
+                    fwrite(p.first.c_str(), 1, index_len, f);
+                    fwrite(&value, sizeof(value), 1, f);
+                    char deleted = 0;
+                    fwrite(&deleted, 1, 1, f);
+                }
+            }
+            fclose(f);
+        }
+    }
+    
+    // Clear and load new bucket
+    current_bucket_data.clear();
+    current_bucket_id = bucket_id;
     
     string filename = get_bucket_filename(bucket_id);
-    if (!file_exists(filename)) {
-        cache_loaded[bucket_id] = true;
-        return;
-    }
+    if (!file_exists(filename)) return;
     
     FILE* f = fopen(filename.c_str(), "rb");
-    if (!f) {
-        cache_loaded[bucket_id] = true;
-        return;
-    }
+    if (!f) return;
     
     char buf[100];
     
@@ -67,23 +93,22 @@ void load_bucket(int bucket_id) {
         
         if (!deleted) {
             string idx(buf, index_len);
-            bucket_cache[bucket_id][idx].insert(value);
+            current_bucket_data[idx].insert(value);
         }
     }
     
     fclose(f);
-    cache_loaded[bucket_id] = true;
 }
 
-// Save bucket to file
-void save_bucket(int bucket_id) {
-    if (!cache_loaded[bucket_id]) return;
+// Save current bucket
+void save_current_bucket() {
+    if (current_bucket_id < 0) return;
     
-    string filename = get_bucket_filename(bucket_id);
+    string filename = get_bucket_filename(current_bucket_id);
     FILE* f = fopen(filename.c_str(), "wb");
     if (!f) return;
     
-    for (auto& p : bucket_cache[bucket_id]) {
+    for (auto& p : current_bucket_data) {
         for (int value : p.second) {
             unsigned char index_len = static_cast<unsigned char>(p.first.length());
             fwrite(&index_len, 1, 1, f);
@@ -100,15 +125,15 @@ void save_bucket(int bucket_id) {
 // Insert entry
 void insert_entry(const string& index, int value, int bucket_id) {
     load_bucket(bucket_id);
-    bucket_cache[bucket_id][index].insert(value);
+    current_bucket_data[index].insert(value);
 }
 
 // Find values
 void find_values(const string& target_index, int bucket_id) {
     load_bucket(bucket_id);
     
-    auto it = bucket_cache[bucket_id].find(target_index);
-    if (it == bucket_cache[bucket_id].end() || it->second.empty()) {
+    auto it = current_bucket_data.find(target_index);
+    if (it == current_bucket_data.end() || it->second.empty()) {
         cout << "null\n";
     } else {
         bool first = true;
@@ -125,11 +150,11 @@ void find_values(const string& target_index, int bucket_id) {
 void delete_entry(const string& target_index, int target_value, int bucket_id) {
     load_bucket(bucket_id);
     
-    auto it = bucket_cache[bucket_id].find(target_index);
-    if (it != bucket_cache[bucket_id].end()) {
+    auto it = current_bucket_data.find(target_index);
+    if (it != current_bucket_data.end()) {
         it->second.erase(target_value);
         if (it->second.empty()) {
-            bucket_cache[bucket_id].erase(it);
+            current_bucket_data.erase(it);
         }
     }
 }
@@ -138,7 +163,6 @@ int main() {
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
     
-    // Fast output
     char* out_buf = new char[1 << 20];
     setvbuf(stdout, out_buf, _IOFBF, 1 << 20);
     
@@ -178,12 +202,8 @@ int main() {
         }
     }
     
-    // Save all loaded buckets
-    for (int i = 0; i < NUM_BUCKETS; i++) {
-        if (cache_loaded[i]) {
-            save_bucket(i);
-        }
-    }
+    // Save current bucket before exit
+    save_current_bucket();
     
     fflush(stdout);
     delete[] out_buf;
