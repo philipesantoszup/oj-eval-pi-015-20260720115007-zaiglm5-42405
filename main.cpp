@@ -6,15 +6,11 @@
 #include <set>
 #include <cstring>
 #include <sys/stat.h>
+#include <map>
 
 using namespace std;
 
-// Use separate files for different purposes:
-// - Data files (bucket0.bin - bucket15.bin): store entries
-// - Index file (idx.bin): stores offset mapping for faster lookups
-
 const int NUM_BUCKETS = 16;
-const size_t INVALID_OFFSET = ~0ULL;
 
 inline bool file_exists(const string& filename) {
     struct stat buffer;
@@ -29,40 +25,28 @@ size_t hash_string(const string& s) {
     return h;
 }
 
+// In-memory cache for each bucket
+// Maps index -> set of values
+map<string, set<int>> bucket_cache[NUM_BUCKETS];
+bool cache_loaded[NUM_BUCKETS] = {false};
+
 string get_bucket_filename(int bucket_id) {
     return "bucket" + to_string(bucket_id) + ".bin";
 }
 
-// Simple append entry
-void append_entry(const string& index, int value, int bucket_id) {
+// Load bucket into memory
+void load_bucket(int bucket_id) {
+    if (cache_loaded[bucket_id]) return;
+    
     string filename = get_bucket_filename(bucket_id);
-    FILE* f = fopen(filename.c_str(), "ab");
-    if (!f) return;
-    
-    unsigned char index_len = static_cast<unsigned char>(index.length());
-    fwrite(&index_len, 1, 1, f);
-    fwrite(index.c_str(), 1, index_len, f);
-    fwrite(&value, sizeof(value), 1, f);
-    char deleted = 0;
-    fwrite(&deleted, 1, 1, f);
-    
-    fclose(f);
-}
-
-// Find all values for an index - scan the file
-void find_values(const string& target_index, int bucket_id) {
-    string filename = get_bucket_filename(bucket_id);
-    
-    set<int> values;
-    
     if (!file_exists(filename)) {
-        cout << "null\n";
+        cache_loaded[bucket_id] = true;
         return;
     }
     
     FILE* f = fopen(filename.c_str(), "rb");
     if (!f) {
-        cout << "null\n";
+        cache_loaded[bucket_id] = true;
         return;
     }
     
@@ -83,19 +67,52 @@ void find_values(const string& target_index, int bucket_id) {
         
         if (!deleted) {
             string idx(buf, index_len);
-            if (idx == target_index) {
-                values.insert(value);
-            }
+            bucket_cache[bucket_id][idx].insert(value);
         }
     }
     
     fclose(f);
+    cache_loaded[bucket_id] = true;
+}
+
+// Save bucket to file
+void save_bucket(int bucket_id) {
+    if (!cache_loaded[bucket_id]) return;
     
-    if (values.empty()) {
+    string filename = get_bucket_filename(bucket_id);
+    FILE* f = fopen(filename.c_str(), "wb");
+    if (!f) return;
+    
+    for (auto& p : bucket_cache[bucket_id]) {
+        for (int value : p.second) {
+            unsigned char index_len = static_cast<unsigned char>(p.first.length());
+            fwrite(&index_len, 1, 1, f);
+            fwrite(p.first.c_str(), 1, index_len, f);
+            fwrite(&value, sizeof(value), 1, f);
+            char deleted = 0;
+            fwrite(&deleted, 1, 1, f);
+        }
+    }
+    
+    fclose(f);
+}
+
+// Insert entry
+void insert_entry(const string& index, int value, int bucket_id) {
+    load_bucket(bucket_id);
+    bucket_cache[bucket_id][index].insert(value);
+}
+
+// Find values
+void find_values(const string& target_index, int bucket_id) {
+    load_bucket(bucket_id);
+    
+    auto it = bucket_cache[bucket_id].find(target_index);
+    if (it == bucket_cache[bucket_id].end() || it->second.empty()) {
         cout << "null\n";
     } else {
         bool first = true;
-        for (int v : values) {
+        for (int v : it->second) {
             if (!first) cout << " ";
             cout << v;
             first = false;
@@ -104,51 +121,24 @@ void find_values(const string& target_index, int bucket_id) {
     }
 }
 
-// Delete entry - scan and mark
+// Delete entry
 void delete_entry(const string& target_index, int target_value, int bucket_id) {
-    string filename = get_bucket_filename(bucket_id);
-    if (!file_exists(filename)) return;
+    load_bucket(bucket_id);
     
-    FILE* f = fopen(filename.c_str(), "r+b");
-    if (!f) return;
-    
-    char buf[100];
-    
-    while (1) {
-        long pos = ftell(f);
-        
-        unsigned char index_len;
-        if (fread(&index_len, 1, 1, f) != 1) break;
-        if (index_len > 65) break;
-        
-        if (fread(buf, 1, index_len, f) != index_len) break;
-        
-        int value;
-        if (fread(&value, sizeof(value), 1, f) != 1) break;
-        
-        char deleted;
-        if (fread(&deleted, 1, 1, f) != 1) break;
-        
-        if (!deleted) {
-            string idx(buf, index_len);
-            if (idx == target_index && value == target_value) {
-                fseek(f, pos + index_len + 1 + 4, SEEK_SET); // seek to deleted byte
-                char del_flag = 1;
-                fwrite(&del_flag, 1, 1, f);
-                fclose(f);
-                return;
-            }
+    auto it = bucket_cache[bucket_id].find(target_index);
+    if (it != bucket_cache[bucket_id].end()) {
+        it->second.erase(target_value);
+        if (it->second.empty()) {
+            bucket_cache[bucket_id].erase(it);
         }
     }
-    
-    fclose(f);
 }
 
 int main() {
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
     
-    // Enable fast output
+    // Fast output
     char* out_buf = new char[1 << 20];
     setvbuf(stdout, out_buf, _IOFBF, 1 << 20);
     
@@ -167,7 +157,7 @@ int main() {
             size_t h = hash_string(index);
             int bucket_id = h % NUM_BUCKETS;
             
-            append_entry(index, value, bucket_id);
+            insert_entry(index, value, bucket_id);
         } else if (cmd == "delete") {
             string index;
             int value;
@@ -185,6 +175,13 @@ int main() {
             int bucket_id = h % NUM_BUCKETS;
             
             find_values(index, bucket_id);
+        }
+    }
+    
+    // Save all loaded buckets
+    for (int i = 0; i < NUM_BUCKETS; i++) {
+        if (cache_loaded[i]) {
+            save_bucket(i);
         }
     }
     
