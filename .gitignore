@@ -4,3 +4,5 @@ code
 Makefile
 cmake_install.cmake
 bucket*.bin
+f*.bin
+data.bin
