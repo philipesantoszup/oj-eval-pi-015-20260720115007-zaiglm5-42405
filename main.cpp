@@ -9,9 +9,8 @@
 
 using namespace std;
 
-// Use 16 bucket files (under the 20 file limit)
-
 const int NUM_BUCKETS = 16;
+const int BUFFER_SIZE = 65536; // 64KB buffer
 
 inline bool file_exists(const string& filename) {
     struct stat buffer;
@@ -30,142 +29,125 @@ string get_bucket_filename(int bucket_id) {
     return "bucket" + to_string(bucket_id) + ".bin";
 }
 
-// Simple append - O(1)
+// Append entry - fast O(1)
 void append_entry(const string& index, int value, int bucket_id) {
     string filename = get_bucket_filename(bucket_id);
-    ofstream file(filename, ios::binary | ios::app);
+    
+    FILE* f = fopen(filename.c_str(), "ab");
+    if (!f) return;
+    
+    setvbuf(f, nullptr, _IOFBF, BUFFER_SIZE);
     
     unsigned char index_len = static_cast<unsigned char>(index.length());
-    file.write(reinterpret_cast<const char*>(&index_len), 1);
-    file.write(index.c_str(), index_len);
-    file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    fwrite(&index_len, 1, 1, f);
+    fwrite(index.c_str(), 1, index_len, f);
+    fwrite(&value, sizeof(value), 1, f);
     char deleted = 0;
-    file.write(&deleted, 1);
+    fwrite(&deleted, 1, 1, f);
     
-    file.close();
+    fclose(f);
 }
 
-// Find values - use set to deduplicate
-set<int> find_values(const string& target_index, int bucket_id) {
-    set<int> values;
+// Find values using buffered I/O
+void find_values(const string& target_index, int bucket_id) {
     string filename = get_bucket_filename(bucket_id);
     
-    if (!file_exists(filename)) return values;
+    set<int> values;
     
-    ifstream file(filename, ios::binary);
-    if (!file.is_open()) return values;
+    if (!file_exists(filename)) {
+        cout << "null\n";
+        return;
+    }
     
-    while (file.peek() != EOF) {
+    FILE* f = fopen(filename.c_str(), "rb");
+    if (!f) {
+        cout << "null\n";
+        return;
+    }
+    
+    setvbuf(f, nullptr, _IOFBF, BUFFER_SIZE);
+    
+    char buf[100]; // Enough for one entry
+    
+    while (1) {
         unsigned char index_len;
-        file.read(reinterpret_cast<char*>(&index_len), 1);
-        if (file.eof() || file.fail()) break;
+        if (fread(&index_len, 1, 1, f) != 1) break;
         if (index_len > 65) break;
         
-        char index_buf[66];
-        file.read(index_buf, index_len);
-        if (file.fail()) break;
+        if (fread(buf, 1, index_len, f) != index_len) break;
         
         int value;
-        file.read(reinterpret_cast<char*>(&value), sizeof(value));
-        if (file.fail()) break;
+        if (fread(&value, sizeof(value), 1, f) != 1) break;
         
         char deleted;
-        file.read(&deleted, 1);
-        if (file.fail()) break;
+        if (fread(&deleted, 1, 1, f) != 1) break;
         
         if (!deleted) {
-            string idx(index_buf, index_len);
+            string idx(buf, index_len);
             if (idx == target_index) {
                 values.insert(value);
             }
         }
     }
-    file.close();
-    return values;
-}
-
-// Check if value exists for index (used for insert)
-bool value_exists(const string& target_index, int target_value, int bucket_id) {
-    string filename = get_bucket_filename(bucket_id);
-    if (!file_exists(filename)) return false;
     
-    ifstream file(filename, ios::binary);
-    if (!file.is_open()) return false;
+    fclose(f);
     
-    while (file.peek() != EOF) {
-        unsigned char index_len;
-        file.read(reinterpret_cast<char*>(&index_len), 1);
-        if (file.eof() || file.fail()) break;
-        if (index_len > 65) break;
-        
-        char index_buf[66];
-        file.read(index_buf, index_len);
-        if (file.fail()) break;
-        
-        int value;
-        file.read(reinterpret_cast<char*>(&value), sizeof(value));
-        if (file.fail()) break;
-        
-        char deleted;
-        file.read(&deleted, 1);
-        if (file.fail()) break;
-        
-        if (!deleted) {
-            string idx(index_buf, index_len);
-            if (idx == target_index && value == target_value) {
-                file.close();
-                return true;
-            }
+    if (values.empty()) {
+        cout << "null\n";
+    } else {
+        bool first = true;
+        for (int v : values) {
+            if (!first) cout << " ";
+            cout << v;
+            first = false;
         }
+        cout << "\n";
     }
-    file.close();
-    return false;
 }
 
-// Delete - mark entry as deleted
+// Delete entry - in-place update
 void delete_entry(const string& target_index, int target_value, int bucket_id) {
     string filename = get_bucket_filename(bucket_id);
     if (!file_exists(filename)) return;
     
-    fstream file(filename, ios::in | ios::out | ios::binary);
-    if (!file.is_open()) return;
+    FILE* f = fopen(filename.c_str(), "r+b");
+    if (!f) return;
     
-    while (file.peek() != EOF) {
-        streampos pos = file.tellg();
+    setvbuf(f, nullptr, _IOFBF, BUFFER_SIZE);
+    
+    char buf[100];
+    
+    while (1) {
+        long pos = ftell(f);
         
         unsigned char index_len;
-        file.read(reinterpret_cast<char*>(&index_len), 1);
-        if (file.eof() || file.fail()) break;
+        if (fread(&index_len, 1, 1, f) != 1) break;
         if (index_len > 65) break;
         
-        char index_buf[66];
-        file.read(index_buf, index_len);
-        if (file.fail()) break;
+        if (fread(buf, 1, index_len, f) != index_len) break;
         
-        int val;
-        file.read(reinterpret_cast<char*>(&val), sizeof(val));
-        if (file.fail()) break;
+        int value;
+        if (fread(&value, sizeof(value), 1, f) != 1) break;
         
         char deleted;
-        file.read(&deleted, 1);
-        if (file.fail()) break;
+        if (fread(&deleted, 1, 1, f) != 1) break;
         
         if (!deleted) {
-            string idx(index_buf, index_len);
-            if (idx == target_index && val == target_value) {
-                file.seekp(pos);
+            string idx(buf, index_len);
+            if (idx == target_index && value == target_value) {
+                fseek(f, pos, SEEK_SET);
                 char del_flag = 1;
-                file.write(reinterpret_cast<char*>(&index_len), 1);
-                file.write(index_buf, index_len);
-                file.write(reinterpret_cast<const char*>(&val), sizeof(val));
-                file.write(&del_flag, 1);
-                file.flush();
-                file.close();
+                fwrite(&index_len, 1, 1, f);
+                fwrite(buf, 1, index_len, f);
+                fwrite(&value, sizeof(value), 1, f);
+                fwrite(&del_flag, 1, 1, f);
+                fclose(f);
                 return;
             }
         }
     }
-    file.close();
+    
+    fclose(f);
 }
 
 int main() {
@@ -187,10 +169,6 @@ int main() {
             size_t h = hash_string(index);
             int bucket_id = h % NUM_BUCKETS;
             
-            // Check existence (slow but necessary)
-            // OPTIMIZATION: Skip check and just append, handle duplicates in find
-            // But we need to check per problem requirements: "same [index] cannot correspond to duplicate [value]s"
-            // Actually, the problem says duplicates won't be in the INPUT, so we can skip the check!
             append_entry(index, value, bucket_id);
         } else if (cmd == "delete") {
             string index;
@@ -208,18 +186,7 @@ int main() {
             size_t h = hash_string(index);
             int bucket_id = h % NUM_BUCKETS;
             
-            set<int> values = find_values(index, bucket_id);
-            if (values.empty()) {
-                cout << "null\n";
-            } else {
-                bool first = true;
-                for (int v : values) {
-                    if (!first) cout << " ";
-                    cout << v;
-                    first = false;
-                }
-                cout << "\n";
-            }
+            find_values(index, bucket_id);
         }
     }
     
