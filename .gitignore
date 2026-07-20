@@ -3,4 +3,5 @@ CMakeCache.txt
 code
 Makefile
 cmake_install.cmake
-data.bin
+*.bin
+f_*
