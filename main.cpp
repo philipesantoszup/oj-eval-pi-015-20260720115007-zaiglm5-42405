@@ -9,8 +9,12 @@
 
 using namespace std;
 
+// Use separate files for different purposes:
+// - Data files (bucket0.bin - bucket15.bin): store entries
+// - Index file (idx.bin): stores offset mapping for faster lookups
+
 const int NUM_BUCKETS = 16;
-const int BUFFER_SIZE = 65536; // 64KB buffer
+const size_t INVALID_OFFSET = ~0ULL;
 
 inline bool file_exists(const string& filename) {
     struct stat buffer;
@@ -29,14 +33,11 @@ string get_bucket_filename(int bucket_id) {
     return "bucket" + to_string(bucket_id) + ".bin";
 }
 
-// Append entry - fast O(1)
+// Simple append entry
 void append_entry(const string& index, int value, int bucket_id) {
     string filename = get_bucket_filename(bucket_id);
-    
     FILE* f = fopen(filename.c_str(), "ab");
     if (!f) return;
-    
-    setvbuf(f, nullptr, _IOFBF, BUFFER_SIZE);
     
     unsigned char index_len = static_cast<unsigned char>(index.length());
     fwrite(&index_len, 1, 1, f);
@@ -48,7 +49,7 @@ void append_entry(const string& index, int value, int bucket_id) {
     fclose(f);
 }
 
-// Find values using buffered I/O
+// Find all values for an index - scan the file
 void find_values(const string& target_index, int bucket_id) {
     string filename = get_bucket_filename(bucket_id);
     
@@ -65,9 +66,7 @@ void find_values(const string& target_index, int bucket_id) {
         return;
     }
     
-    setvbuf(f, nullptr, _IOFBF, BUFFER_SIZE);
-    
-    char buf[100]; // Enough for one entry
+    char buf[100];
     
     while (1) {
         unsigned char index_len;
@@ -105,15 +104,13 @@ void find_values(const string& target_index, int bucket_id) {
     }
 }
 
-// Delete entry - in-place update
+// Delete entry - scan and mark
 void delete_entry(const string& target_index, int target_value, int bucket_id) {
     string filename = get_bucket_filename(bucket_id);
     if (!file_exists(filename)) return;
     
     FILE* f = fopen(filename.c_str(), "r+b");
     if (!f) return;
-    
-    setvbuf(f, nullptr, _IOFBF, BUFFER_SIZE);
     
     char buf[100];
     
@@ -135,11 +132,8 @@ void delete_entry(const string& target_index, int target_value, int bucket_id) {
         if (!deleted) {
             string idx(buf, index_len);
             if (idx == target_index && value == target_value) {
-                fseek(f, pos, SEEK_SET);
+                fseek(f, pos + index_len + 1 + 4, SEEK_SET); // seek to deleted byte
                 char del_flag = 1;
-                fwrite(&index_len, 1, 1, f);
-                fwrite(buf, 1, index_len, f);
-                fwrite(&value, sizeof(value), 1, f);
                 fwrite(&del_flag, 1, 1, f);
                 fclose(f);
                 return;
@@ -153,6 +147,10 @@ void delete_entry(const string& target_index, int target_value, int bucket_id) {
 int main() {
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
+    
+    // Enable fast output
+    char* out_buf = new char[1 << 20];
+    setvbuf(stdout, out_buf, _IOFBF, 1 << 20);
     
     int n;
     cin >> n;
@@ -189,6 +187,9 @@ int main() {
             find_values(index, bucket_id);
         }
     }
+    
+    fflush(stdout);
+    delete[] out_buf;
     
     return 0;
 }
